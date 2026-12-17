@@ -1,0 +1,584 @@
+-- HyperX Project: UI + auto-bounty hunter + server hop + live player list
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LOGO = ""
+local W, B = Color3.new(1,1,1), Color3.new(0,0,0)
+local S, P = UDim2.fromScale, UDim2.new
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+local CONFIG = {
+    SPIRE_POS = Vector3.new(-5029, 600, -5356),   -- Castle on the Sea spire; replace Y with your tested value
+    HOP_MIN_PLAYERS = 7,
+    HOP_REGION = "singapore",
+    SEARCH_DURATION = 15,
+    SWORD_Z_HOLD = 1.0,
+    MELEE_Z_HOLD = 2.0,
+    COMBO_WAIT = 1.0,
+    RACE_V3_KEY = Enum.KeyCode.V,
+    SWORD_NAME = "",          -- "" = use equipped / heuristic
+    MELEE_NAME = "",          -- "" = use equipped / heuristic
+    TEAM_REMOTE = "SetTeam",  -- CommF_ arg
+    COBALT_TELEPORT = nil,    -- optional function(pos) for cobalt-remote teleport
+    SCRIPT_URL = "",          -- for queue_on_teleport auto-execute
+    CONFIG_FILE = "hyperx_config.json",
+}
+
+local state = {
+    team = nil,
+    auto_team = false,
+    auto_bounty = false,
+    auto_execute = false,
+    running = true,
+    status = "Idle",
+}
+
+-- ============================================================
+-- VISUAL BUILD — preserved
+-- ============================================================
+local gui = Instance.new("ScreenGui")
+gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset = "HyperXProject", false, true
+gui.Parent = script.Parent
+
+local spins = {}
+local function make(class, parent, props)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local function style(o, radius, thick, spin)
+	make("UICorner", o, {CornerRadius = radius or UDim.new(0, 8)})
+	local s = make("UIStroke", o, {Color = W, Thickness = thick or 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border})
+	if spin then
+		table.insert(spins, make("UIGradient", s, {Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(50,50,50)),
+			ColorSequenceKeypoint.new(0.5, W),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(50,50,50))})}))
+	end
+end
+local function frame(parent, pos, size)
+	return make("Frame", parent, {Position = pos, Size = size, BackgroundColor3 = B, BorderSizePixel = 0})
+end
+local function label(parent, text, pos, size)
+	local l = make("TextLabel", parent, {Position = pos, Size = size, Text = text, TextColor3 = W,
+		BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextScaled = true,
+		TextStrokeColor3 = W, TextStrokeTransparency = 0.8})
+	make("UITextSizeConstraint", l, {MaxTextSize = 18})
+	return l
+end
+local function button(parent, text, pos, size)
+	local b = make("TextButton", parent, {Position = pos, Size = size, Text = text, TextColor3 = W,
+		BackgroundColor3 = B, AutoButtonColor = false, Font = Enum.Font.GothamBold, TextScaled = true})
+	make("UITextSizeConstraint", b, {MaxTextSize = 16})
+	style(b)
+	return b
+end
+local function light(b, on)
+	TweenService:Create(b, TweenInfo.new(0.2), {BackgroundColor3 = on and W or B, TextColor3 = on and B or W}):Play()
+end
+local function logo(parent, pos, size)
+	local b = make(LOGO == "" and "TextButton" or "ImageButton", parent,
+		{Position = pos, Size = size, BackgroundColor3 = B})
+	if LOGO == "" then b.Text, b.TextColor3, b.TextScaled = "✦", W, true else b.Image = LOGO end
+	make("UIAspectRatioConstraint", b, {})
+	style(b, UDim.new(1, 0), 2)
+	return b
+end
+
+-- main window
+local win = frame(gui, S(0.21, 0.215), S(0.58, 0.68))
+style(win, UDim.new(0, 14), 3, true)
+label(win, "HyperX Project", S(0.03, 0.03), S(0.6, 0.09))
+local minB = button(win, "–", S(0.79, 0.025), S(0.08, 0.1))
+local closeB = button(win, "X", S(0.89, 0.025), S(0.08, 0.1))
+local mainTab = button(win, "Main", S(0.03, 0.16), S(0.46, 0.11))
+local miscTab = button(win, "Misc", S(0.51, 0.16), S(0.46, 0.11))
+local main = frame(win, S(0.03, 0.3), S(0.94, 0.67))
+local misc = frame(win, S(0.03, 0.3), S(0.94, 0.67))
+
+-- main tab
+label(main, "Team", S(0, 0), S(1, 0.1))
+local select = button(main, "Select team ▾", S(0, 0.12), S(1, 0.15))
+local auto = button(main, "Auto select team: OFF", S(0, 0.31), S(1, 0.15))
+label(main, "Hunt", S(0, 0.52), S(1, 0.1))
+local bounty = button(main, "Auto Bounty: OFF", S(0, 0.65), S(1, 0.15))
+label(main, "Use E claw + Dragon heart and pilot helmet", S(0, 0.83), S(1, 0.1)).TextTransparency = 0.25
+local teams = frame(main, S(0, 0.29), S(1, 0.19))
+teams.ZIndex, teams.Visible = 5, false
+for i, name in ipairs({"Pirate", "Marine"}) do
+	local t = button(teams, name, S((i - 1) * 0.51, 0), S(0.49, 0.9))
+	t.ZIndex = 6
+	t.Activated:Connect(function()
+		state.team = name
+		select.Text, teams.Visible = name .. " ▾", false
+	end)
+end
+select.Activated:Connect(function() teams.Visible = not teams.Visible end)
+
+-- misc tab
+local save = button(misc, "Save configuration", S(0, 0.05), S(1, 0.18))
+local exec = button(misc, "Auto execute: OFF", S(0, 0.29), S(1, 0.18))
+
+-- toggle wiring
+local function bind_toggle(b, name, key, on_activate)
+	local on = false
+	b.Activated:Connect(function()
+		on = not on
+		state[key] = on
+		b.Text = name .. (on and ": ON" or ": OFF")
+		light(b, on)
+		if on_activate then on_activate(on) end
+	end)
+	return function(v) on = v; state[key] = v; b.Text = name .. (v and ": ON" or ": OFF"); light(b, v) end
+end
+bind_toggle(auto, "Auto select team", "auto_team")
+local set_bounty_ui = bind_toggle(bounty, "Auto Bounty", "auto_bounty")
+local set_exec_ui = bind_toggle(exec, "Auto execute", "auto_execute")
+
+local function tab(isMain)
+	main.Visible, misc.Visible = isMain, not isMain
+	light(mainTab, isMain)
+	light(miscTab, not isMain)
+end
+mainTab.Activated:Connect(function() tab(true) end)
+miscTab.Activated:Connect(function() tab(false) end)
+tab(true)
+
+-- minimized panel + HUD
+local list = frame(gui, S(0.815, 0.18), S(0.15, 0.6))
+style(list, UDim.new(0, 12), 3, true)
+label(list, "HyperX Project", S(0.05, 0.03), S(0.9, 0.08))
+
+local player_scroll = make("ScrollingFrame", list, {
+	Position = S(0.05, 0.13),
+	Size = S(0.9, 0.85),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = W,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+})
+local player_layout = make("UIListLayout", player_scroll, {
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	Padding = UDim.new(0, 3),
+})
+
+local hud = label(gui, "● HyperX Project\nStatus: Idle", P(0.4, 0, 0.025, 0), S(0.2, 0.12))
+hud.BackgroundTransparency, hud.BackgroundColor3 = 0, B
+style(hud, UDim.new(1, 0), 2)
+local toggle = logo(gui, S(0.08, 0.465), S(0.082, 0.175))
+
+local function set_status(text)
+	state.status = text
+	hud.Text = "● HyperX Project\nStatus: " .. text
+end
+
+local function view(open, minimized)
+	win.Visible = open
+	list.Visible, hud.Visible = minimized, minimized
+end
+view(false, true)
+minB.Activated:Connect(function() view(false, true) end)
+closeB.Activated:Connect(function() view(false, false) end)
+toggle.Activated:Connect(function() view(not win.Visible, win.Visible) end)
+
+-- ============================================================
+-- PLAYER STATS
+-- ============================================================
+local local_player = Players.LocalPlayer
+
+local function get_level(plr)
+	local ls = plr:FindFirstChild("leaderstats")
+	if ls then
+		local lvl = ls:FindFirstChild("Level")
+		if lvl then return lvl.Value end
+	end
+	local ps = plr:FindFirstChild("PlayerStats")
+	if ps then
+		local lvl = ps:FindFirstChild("Level")
+		if lvl then return lvl.Value end
+	end
+	return 0
+end
+
+local function get_pvp_state(plr)
+	local char = plr.Character
+	-- combat overrides everything
+	local combat = plr:GetAttribute("InCombat")
+	if combat == nil and char then combat = char:GetAttribute("InCombat") end
+	if combat == true then return "combat" end
+	-- pvp state from attributes
+	local pvp = plr:GetAttribute("PvP")
+	if pvp == nil then pvp = plr:GetAttribute("PvPEnabled") end
+	if pvp == nil and char then pvp = char:GetAttribute("PvP") end
+	if pvp == nil and char then pvp = char:GetAttribute("PvPEnabled") end
+	-- fallback to BoolValue objects
+	if pvp == nil then
+		for _, c in ipairs({plr, char}) do
+			if c then
+				local v = c:FindFirstChild("PvP") or c:FindFirstChild("PvPEnabled")
+				if v and v:IsA("BoolValue") then pvp = v.Value break end
+			end
+		end
+	end
+	if pvp == true then return "on" end
+	return "off"
+end
+
+local function refresh_players()
+	for _, c in ipairs(player_scroll:GetChildren()) do
+		if c:IsA("TextLabel") then c:Destroy() end
+	end
+	local rows = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local lvl = get_level(plr)
+		local pstate = get_pvp_state(plr)
+		local color, tag
+		if pstate == "combat" then color, tag = Color3.fromRGB(255, 220, 0), "[C]"
+		elseif pstate == "on" then color, tag = Color3.fromRGB(0, 255, 80), "[PvP]"
+		else color, tag = Color3.fromRGB(255, 60, 60), "[Off]" end
+		table.insert(rows, {plr = plr, lvl = lvl, color = color, tag = tag})
+	end
+	table.sort(rows, function(a, b) return a.lvl > b.lvl end)
+	for i, r in ipairs(rows) do
+		make("TextLabel", player_scroll, {
+			Size = UDim2.new(1, -8, 0, 18),
+			BackgroundTransparency = 1,
+			Text = string.format("%s (%d) %s", r.plr.Name, r.lvl, r.tag),
+			TextColor3 = r.color,
+			Font = Enum.Font.Gotham,
+			TextScaled = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = i,
+		})
+	end
+	player_scroll.CanvasSize = UDim2.new(0, 0, 0, #rows * 21)
+end
+
+task.spawn(function()
+	while state.running do
+		pcall(refresh_players)
+		task.wait(0.5)
+	end
+end)
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+local function get_root(plr)
+	local c = plr.Character
+	if not c then return nil end
+	return c:FindFirstChild("HumanoidRootPart")
+end
+
+local function is_alive(plr)
+	local c = plr.Character
+	if not c then return false end
+	local h = c:FindFirstChildOfClass("Humanoid")
+	return h and h.Health > 0
+end
+
+local function get_all_targets()
+	local out = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= local_player and is_alive(plr) and get_root(plr) then
+			table.insert(out, plr)
+		end
+	end
+	return out
+end
+
+-- equip a tool by name substring
+local function equip_tool(substr)
+	local char = local_player.Character
+	if not char then return false end
+	local backpack = local_player:FindFirstChild("Backpack")
+	for _, c in ipairs({char, backpack}) do
+		if c then
+			for _, t in ipairs(c:GetChildren()) do
+				if t:IsA("Tool") and t.Name:lower():find(substr:lower(), 1, true) then
+					t.Parent = char
+					task.wait(0.05)
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function equip_sword()
+	if CONFIG.SWORD_NAME ~= "" then
+		return equip_tool(CONFIG.SWORD_NAME)
+	end
+	local char = local_player.Character
+	if not char then return false end
+	-- if something's equipped and doesn't look like melee, assume it's the sword
+	local equipped = char:FindFirstChildOfClass("Tool")
+	if equipped and not equipped.Name:lower():find("godhuman", 1, true) then
+		return true
+	end
+	for _, kw in ipairs({"sword", "blade", "cutlass", "saber", "katana"}) do
+		if equip_tool(kw) then return true end
+	end
+	return false
+end
+
+local function equip_melee()
+	if CONFIG.MELEE_NAME ~= "" then
+		return equip_tool(CONFIG.MELEE_NAME)
+	end
+	for _, kw in ipairs({"godhuman", "superhuman", "blackleg", "black leg", "fishman", "dragon talon", "fighting"}) do
+		if equip_tool(kw) then return true end
+	end
+	return false
+end
+
+local function hold_z(duration, aim_plr)
+	VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Z, false, game)
+	local t0 = os.clock()
+	while os.clock() - t0 < duration do
+		if aim_plr and is_alive(aim_plr) then
+			local root, tgt = get_root(local_player), get_root(aim_plr)
+			if root and tgt then
+				root.CFrame = CFrame.lookAt(root.Position, tgt.Position)
+			end
+		end
+		task.wait(0.1)
+	end
+	VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Z, false, game)
+end
+
+local function use_race_v3()
+	if not CONFIG.RACE_V3_KEY then return end
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, CONFIG.RACE_V3_KEY, false, game)
+		task.wait(0.1)
+		VirtualInputManager:SendKeyEvent(false, CONFIG.RACE_V3_KEY, false, game)
+	end)
+end
+
+local function tp_to_spire()
+	local pos = CONFIG.SPIRE_POS
+	if CONFIG.COBALT_TELEPORT then
+		local ok = pcall(CONFIG.COBALT_TELEPORT, pos)
+		if ok then return true end
+	end
+	local root = get_root(local_player)
+	if root then
+		root.CFrame = CFrame.new(pos)
+		return true
+	end
+	return false
+end
+
+-- ============================================================
+-- COMBO
+-- ============================================================
+local function run_combo_on(plr)
+	if not is_alive(plr) then return end
+	local root, tgt = get_root(local_player), get_root(plr)
+	if not root or not tgt then return end
+	root.CFrame = CFrame.lookAt(root.Position, tgt.Position)
+	equip_sword()
+	hold_z(CONFIG.SWORD_Z_HOLD, plr)
+	task.wait(CONFIG.COMBO_WAIT)
+	equip_melee()
+	hold_z(CONFIG.MELEE_Z_HOLD, plr)
+end
+
+local function full_hunt_cycle()
+	tp_to_spire()
+	task.wait(0.2)
+	use_race_v3()
+	task.wait(0.2)
+	local targets = get_all_targets()
+	if #targets == 0 then return false end
+	set_status("Hunting target")
+	for _, plr in ipairs(targets) do
+		if not is_alive(plr) then continue end
+		run_combo_on(plr)
+	end
+	return true
+end
+
+-- ============================================================
+-- TEAM
+-- ============================================================
+local function set_team(team)
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if not remotes then return false end
+	local commF = remotes:FindFirstChild("CommF_")
+	if not commF then return false end
+	local ok = pcall(function()
+		commF:InvokeServer(CONFIG.TEAM_REMOTE, team)
+	end)
+	if not ok then
+		-- try alternate arg
+		pcall(function()
+			commF:InvokeServer(CONFIG.TEAM_REMOTE, team == "Pirate" and "Pirates" or "Marines")
+		end)
+	end
+	return ok
+end
+
+-- ============================================================
+-- SERVER HOP
+-- ============================================================
+local function fetch_servers()
+	local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
+	local resp
+	local ok = pcall(function()
+		if syn and syn.request then resp = syn.request({Url = url, Method = "GET"})
+		elseif request then resp = request({Url = url, Method = "GET"})
+		elseif http_request then resp = http_request({Url = url, Method = "GET"}) end
+	end)
+	if ok and resp and resp.Body then
+		local s, d = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+		if s and d and d.data then return d.data end
+	end
+	return {}
+end
+
+local function find_singapore_server()
+	local servers = fetch_servers()
+	local best = nil
+	for _, s in ipairs(servers) do
+		if s.region and s.region:lower():find(CONFIG.HOP_REGION, 1, true)
+			and s.playing and s.playing >= CONFIG.HOP_MIN_PLAYERS
+			and s.playing < s.maxPlayers then
+			if not best or s.playing > best.playing then best = s end
+		end
+	end
+	return best
+end
+
+local function server_hop()
+	local server = find_singapore_server()
+	if server then
+		pcall(function()
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, server.id, local_player)
+		end)
+		return true
+	end
+	return false
+end
+
+-- ============================================================
+-- CONFIG PERSISTENCE
+-- ============================================================
+local function save_config()
+	local data = {
+		team = state.team,
+		auto_team = state.auto_team,
+		auto_bounty = state.auto_bounty,
+		auto_execute = state.auto_execute,
+	}
+	local s, enc = pcall(HttpService.JSONEncode, HttpService, data)
+	if s and writefile then pcall(writefile, CONFIG.CONFIG_FILE, enc) end
+	getgenv().HyperXConfig = data
+end
+
+local function load_config()
+	local data
+	if isfile and readfile and isfile(CONFIG.CONFIG_FILE) then
+		local s, content = pcall(readfile, CONFIG.CONFIG_FILE)
+		if s and content then
+			local ok, d = pcall(HttpService.JSONDecode, HttpService, content)
+			if ok then data = d end
+		end
+	end
+	if not data then data = getgenv().HyperXConfig end
+	if not data then return end
+	state.team = data.team
+	state.auto_team = data.auto_team or false
+	state.auto_bounty = data.auto_bounty or false
+	state.auto_execute = data.auto_execute or false
+	if state.team then select.Text = state.team .. " ▾" end
+	set_bounty_ui(state.auto_bounty)
+	set_exec_ui(state.auto_execute)
+end
+load_config()
+
+save.Activated:Connect(function()
+	save_config()
+	save.Text = "Configuration saved"
+	task.wait(1.5)
+	save.Text = "Save configuration"
+end)
+
+-- ============================================================
+-- AUTO EXECUTE — queue_on_teleport
+-- ============================================================
+local function schedule_auto_execute()
+	if not state.auto_execute then return end
+	if CONFIG.SCRIPT_URL ~= "" and queue_on_teleport then
+		pcall(function()
+			queue_on_teleport(string.format("loadstring(game:HttpGet(%q))()", CONFIG.SCRIPT_URL))
+		end)
+	end
+end
+
+-- ============================================================
+-- MAIN LOOP
+-- ============================================================
+local function main_loop()
+	while state.running and gui.Parent do
+		local ok, err = pcall(function()
+			if not (state.auto_bounty and state.auto_execute) then
+				if state.status ~= "Idle" then set_status("Idle") end
+				return
+			end
+			if not get_root(local_player) then
+				set_status("Respawning")
+				task.wait(0.5)
+				return
+			end
+			if state.auto_team and state.team then
+				set_team(state.team)
+			end
+			-- try hunting cycle
+			local hunted = full_hunt_cycle()
+			if not hunted then
+				set_status("Searching for target")
+				local t0 = os.clock()
+				local found = false
+				while os.clock() - t0 < CONFIG.SEARCH_DURATION do
+					if #get_all_targets() > 0 then found = true break end
+					task.wait(0.5)
+				end
+				if not found then
+					set_status("No eligible target found")
+					task.wait(1.5)
+					set_status("Hopping Server")
+					schedule_auto_execute()
+					if server_hop() then
+						set_status("Joining the server")
+						task.wait(5)
+					end
+				end
+			end
+		end)
+	end
+end
+
+task.spawn(main_loop)
+
+-- ============================================================
+-- SPIN LOOP + CLEANUP
+-- ============================================================
+local conn = RunService.RenderStepped:Connect(function(dt)
+	for _, g in ipairs(spins) do g.Rotation = (g.Rotation + dt * 120) % 360 end
+end)
+gui.Destroying:Connect(function()
+	conn:Disconnect()
+	state.running = false
+end)
